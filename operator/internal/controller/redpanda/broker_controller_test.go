@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -532,6 +533,8 @@ func (s *BrokerControllerSuite) TestPVAffinityRemediation() {
 	require.NoError(t, c.Patch(ctx, rp, patch))
 
 	// Create Broker CRs for all 3 pods.
+	// Use VolumeClaimTemplates (not ExistingClaims) so the controller can
+	// recreate PVCs after PV-affinity remediation deletes them.
 	var brokers []*redpandav1alpha2.Broker
 	for i := range 3 {
 		podName := fmt.Sprintf("%s-%d", rp.Name, i)
@@ -545,13 +548,23 @@ func (s *BrokerControllerSuite) TestPVAffinityRemediation() {
 		require.NoError(t, err)
 		checksum := fmt.Sprintf("%x", sha256.Sum256(specBytes))
 
-		var existingClaims []redpandav1alpha2.ExistingClaim
+		var vcts []redpandav1alpha2.BrokerVolumeClaim
 		for _, vol := range pod.Spec.Volumes {
-			if vol.PersistentVolumeClaim != nil {
-				existingClaims = append(existingClaims, redpandav1alpha2.ExistingClaim{
-					Name: vol.PersistentVolumeClaim.ClaimName,
-				})
+			if vol.PersistentVolumeClaim == nil {
+				continue
 			}
+			pvcName := vol.PersistentVolumeClaim.ClaimName
+			vctName := strings.TrimSuffix(pvcName, "-"+podName)
+
+			var pvc corev1.PersistentVolumeClaim
+			require.NoError(t, c.Get(ctx, client.ObjectKey{Name: pvcName, Namespace: rp.Namespace}, &pvc))
+
+			pvcSpec := pvc.Spec
+			pvcSpec.VolumeName = ""
+			vcts = append(vcts, redpandav1alpha2.BrokerVolumeClaim{
+				Name: vctName,
+				Spec: pvcSpec,
+			})
 		}
 
 		broker := &redpandav1alpha2.Broker{
@@ -567,7 +580,7 @@ func (s *BrokerControllerSuite) TestPVAffinityRemediation() {
 					Spec:        podSpec,
 				},
 				Storage: redpandav1alpha2.BrokerStorage{
-					ExistingClaims: existingClaims,
+					VolumeClaimTemplates: vcts,
 				},
 			},
 		}

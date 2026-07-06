@@ -9,6 +9,7 @@ rules:
   resources:
   - configmaps
   - endpoints
+  - persistentvolumeclaims
   - pods
   - secrets
   - serviceaccounts
@@ -39,14 +40,17 @@ rules:
 - apiGroups:
   - ""
   resources:
-  - persistentvolumeclaims
+  - nodes
   verbs:
-  - create
+  - get
+- apiGroups:
+  - ""
+  resources:
+  - persistentvolumes
+  verbs:
   - get
   - list
   - patch
-  - update
-  - watch
 - apiGroups:
   - apps
   resources:

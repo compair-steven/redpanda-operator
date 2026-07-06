@@ -80,12 +80,32 @@ func SetupBrokerController(_ context.Context, mgr multicluster.Manager, clientFa
 
 type brokerReconciliationState struct {
 	broker  *redpandav1alpha2.Broker
-	pod     *corev1.Pod
+	pod     *corev1.Pod                  // nil when pod does not exist yet
 	phase   redpandav1alpha2.BrokerPhase // empty = compute from pod status
 	granted bool
 }
 
 type brokerReconcilerFn func(ctx context.Context, state *brokerReconciliationState, cluster cluster.Cluster) (ctrl.Result, error)
+
+func (r *BrokerReconciler) fetchState(ctx context.Context, k8sClient client.Client, broker *redpandav1alpha2.Broker) (*brokerReconciliationState, error) {
+	state := &brokerReconciliationState{
+		broker:  broker,
+		granted: hasValidRollGrant(ctx, broker),
+	}
+
+	var pod corev1.Pod
+	err := k8sClient.Get(ctx, client.ObjectKey{Name: broker.PodName(), Namespace: broker.Namespace}, &pod)
+	switch {
+	case apierrors.IsNotFound(err):
+		// state.pod remains nil
+	case err != nil:
+		return nil, err
+	default:
+		state.pod = &pod
+	}
+
+	return state, nil
+}
 
 func (r *BrokerReconciler) Reconcile(ctx context.Context, req mcreconcile.Request) (ctrl.Result, error) {
 	l := log.FromContext(ctx).WithName("BrokerReconciler.Reconcile")
@@ -114,10 +134,9 @@ func (r *BrokerReconciler) Reconcile(ctx context.Context, req mcreconcile.Reques
 		return r.reconcileDelete(ctx, l, k8sClient, &broker, broker.PodName())
 	}
 
-	state := &brokerReconciliationState{
-		broker:  &broker,
-		pod:     &corev1.Pod{},
-		granted: hasValidRollGrant(ctx, &broker),
+	state, err := r.fetchState(ctx, k8sClient, &broker)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
 
 	reconcilers := []brokerReconcilerFn{
@@ -144,10 +163,14 @@ func (r *BrokerReconciler) Reconcile(ctx context.Context, req mcreconcile.Reques
 }
 
 func (r *BrokerReconciler) reconcilePVCs(ctx context.Context, state *brokerReconciliationState, cluster cluster.Cluster) (ctrl.Result, error) {
+	broker := state.broker
+	if broker.Spec.Decommission {
+		return ctrl.Result{}, nil
+	}
+
 	l := log.FromContext(ctx)
 	k8sClient := cluster.GetClient()
 	scheme := cluster.GetScheme()
-	broker := state.broker
 	podName := broker.PodName()
 
 	for _, vct := range broker.Spec.Storage.VolumeClaimTemplates {
@@ -184,10 +207,10 @@ func (r *BrokerReconciler) reconcilePod(ctx context.Context, state *brokerReconc
 	broker := state.broker
 	podName := broker.PodName()
 
-	var pod corev1.Pod
-	err := k8sClient.Get(ctx, client.ObjectKey{Name: podName, Namespace: broker.Namespace}, &pod)
-	switch {
-	case apierrors.IsNotFound(err):
+	if state.pod == nil {
+		if broker.Spec.Decommission {
+			return ctrl.Result{}, nil
+		}
 		if !state.granted {
 			l.Info("no roll-grant, skipping pod creation", "name", podName)
 			state.phase = redpandav1alpha2.BrokerPhasePending
@@ -202,40 +225,36 @@ func (r *BrokerReconciler) reconcilePod(ctx context.Context, state *brokerReconc
 			return ctrl.Result{}, err
 		}
 		return ctrl.Result{Requeue: true}, nil
-
-	case err != nil:
-		return ctrl.Result{}, err
-
-	default:
-		if ownerRef := metav1.GetControllerOf(&pod); ownerRef != nil && !metav1.IsControlledBy(&pod, broker) {
-			l.Info("pod owned by another controller (shadow mode)", "owner", ownerRef.Kind+"/"+ownerRef.Name)
-			state.pod = &pod
-			state.phase = redpandav1alpha2.BrokerPhasePending
-			return ctrl.Result{RequeueAfter: periodicRequeue}, nil
-		}
-		if metav1.GetControllerOf(&pod) == nil {
-			l.Info("adopting orphaned pod", "name", podName)
-			if pod.Annotations == nil {
-				pod.Annotations = map[string]string{}
-			}
-			if cs := broker.Spec.PodTemplate.Annotations["config.redpanda.com/checksum"]; cs != "" {
-				pod.Annotations["config.redpanda.com/checksum"] = cs
-			}
-			if err := controllerutil.SetControllerReference(broker, &pod, scheme); err != nil {
-				return ctrl.Result{}, err
-			}
-			if err := k8sClient.Update(ctx, &pod); err != nil {
-				return ctrl.Result{}, err
-			}
-			return ctrl.Result{Requeue: true}, nil
-		}
-		state.pod = &pod
-		return ctrl.Result{}, nil
 	}
+
+	pod := state.pod
+	if ownerRef := metav1.GetControllerOf(pod); ownerRef != nil && !metav1.IsControlledBy(pod, broker) {
+		l.Info("pod owned by another controller (shadow mode)", "owner", ownerRef.Kind+"/"+ownerRef.Name)
+		state.phase = redpandav1alpha2.BrokerPhasePending
+		return ctrl.Result{RequeueAfter: periodicRequeue}, nil
+	}
+	if metav1.GetControllerOf(pod) == nil {
+		l.Info("adopting orphaned pod", "name", podName)
+		if pod.Annotations == nil {
+			pod.Annotations = map[string]string{}
+		}
+		if cs := broker.Spec.PodTemplate.Annotations["config.redpanda.com/checksum"]; cs != "" {
+			pod.Annotations["config.redpanda.com/checksum"] = cs
+		}
+		if err := controllerutil.SetControllerReference(broker, pod, scheme); err != nil {
+			return ctrl.Result{}, err
+		}
+		if err := k8sClient.Update(ctx, pod); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{Requeue: true}, nil
+	}
+
+	return ctrl.Result{}, nil
 }
 
 func (r *BrokerReconciler) reconcilePVCAdoption(ctx context.Context, state *brokerReconciliationState, cluster cluster.Cluster) (ctrl.Result, error) {
-	if state.pod.Name == "" {
+	if state.pod == nil {
 		return ctrl.Result{}, nil
 	}
 	l := log.FromContext(ctx)
@@ -264,7 +283,7 @@ func (r *BrokerReconciler) reconcilePVCAdoption(ctx context.Context, state *brok
 }
 
 func (r *BrokerReconciler) reconcilePVAffinity(ctx context.Context, state *brokerReconciliationState, cluster cluster.Cluster) (ctrl.Result, error) {
-	if state.pod.Name == "" || !pvcunbinder.PodHasVolumeAffinityUnschedulable(state.pod) {
+	if state.pod == nil || !pvcunbinder.PodHasVolumeAffinityUnschedulable(state.pod) {
 		return ctrl.Result{}, nil
 	}
 	l := log.FromContext(ctx)
@@ -287,7 +306,7 @@ func (r *BrokerReconciler) reconcilePVAffinity(ctx context.Context, state *broke
 }
 
 func (r *BrokerReconciler) reconcilePodRotation(ctx context.Context, state *brokerReconciliationState, cluster cluster.Cluster) (ctrl.Result, error) {
-	if state.pod.Name == "" {
+	if state.pod == nil {
 		return ctrl.Result{}, nil
 	}
 	broker := state.broker
@@ -322,7 +341,7 @@ func (r *BrokerReconciler) reconcilePodRotation(ctx context.Context, state *brok
 }
 
 func (r *BrokerReconciler) reconcileBrokerRegistration(ctx context.Context, state *brokerReconciliationState, _ cluster.Cluster) (ctrl.Result, error) {
-	if state.pod.Name == "" || !isPodReady(state.pod) {
+	if state.pod == nil || !isPodReady(state.pod) {
 		return ctrl.Result{}, nil
 	}
 
@@ -383,9 +402,11 @@ func (r *BrokerReconciler) reconcileDecommission(ctx context.Context, state *bro
 		k8sClient := cluster.GetClient()
 		podName := broker.PodName()
 
-		l.Info("deleting pod after decommission", "name", podName)
-		if err := k8sClient.Delete(ctx, state.pod); err != nil && !apierrors.IsNotFound(err) {
-			return ctrl.Result{}, err
+		if state.pod != nil {
+			l.Info("deleting pod after decommission", "name", podName)
+			if err := k8sClient.Delete(ctx, state.pod); err != nil && !apierrors.IsNotFound(err) {
+				return ctrl.Result{}, err
+			}
 		}
 		for _, vct := range broker.Spec.Storage.VolumeClaimTemplates {
 			pvcName := fmt.Sprintf("%s-%s", vct.Name, podName)
@@ -422,6 +443,9 @@ func (r *BrokerReconciler) reconcileDecommission(ctx context.Context, state *bro
 func (r *BrokerReconciler) syncBrokerStatus(ctx context.Context, state *brokerReconciliationState, k8sCluster cluster.Cluster, result ctrl.Result) (ctrl.Result, error) {
 	broker := state.broker
 	pod := state.pod
+	if pod == nil {
+		pod = &corev1.Pod{}
+	}
 	k8sClient := k8sCluster.GetClient()
 	gen := broker.Generation
 
@@ -739,15 +763,6 @@ func (r *BrokerReconciler) remediatePVAffinity(ctx context.Context, l logr.Logge
 	}
 
 	return true, nil
-}
-
-func (r *BrokerReconciler) enableMaintenanceMode(ctx context.Context, broker *redpandav1alpha2.Broker) error {
-	admin, err := r.ClientFactory.RedpandaAdminClient(ctx, broker)
-	if err != nil {
-		return err
-	}
-	defer admin.Close()
-	return admin.EnableMaintenanceMode(ctx, int(*broker.Status.BrokerID))
 }
 
 func (r *BrokerReconciler) disableMaintenanceMode(ctx context.Context, broker *redpandav1alpha2.Broker) error {
