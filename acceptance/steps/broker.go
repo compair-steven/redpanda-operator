@@ -168,7 +168,7 @@ func allBrokerCRsRunning(ctx context.Context, t framework.TestingT, clusterName 
 	}, 5*time.Minute, 5*time.Second, "not all Broker CRs reached Running phase")
 }
 
-func setDecommissionOnBroker(ctx context.Context, t framework.TestingT, brokerName, _ string) {
+func setDecommissionOnBroker(ctx context.Context, t framework.TestingT, brokerName string) {
 	key := t.ResourceKey(brokerName)
 	var broker redpandav1alpha2.Broker
 	require.NoError(t, t.Get(ctx, key, &broker))

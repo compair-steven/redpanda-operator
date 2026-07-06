@@ -59,17 +59,6 @@ func newMulticlusterStatefulSet(set *appsv1.StatefulSet, clusterName, canonicalC
 	}
 }
 
-// newMulticlusterPod builds a MulticlusterPod, setting its cluster name and
-// canonical cluster name together so callers can't accidentally set one
-// without the other.
-func newMulticlusterPod(pod *corev1.Pod, clusterName, canonicalClusterName string) *MulticlusterPod {
-	return &MulticlusterPod{
-		Pod:                  pod,
-		clusterName:          clusterName,
-		canonicalClusterName: canonicalClusterName,
-	}
-}
-
 // podWithOrdinals is a container for sorting pods
 // by their ordinals
 type podsWithOrdinals struct {
@@ -539,11 +528,11 @@ func (p *PoolTracker) PodsToRoll() []*MulticlusterPod {
 			// the CurrentRevision on the StatefulSet can't be used here due to leveraging onDelete
 			if len(existing.revisions) == 0 {
 				// we have no revisions, just assume this needs to be rolled
-				pods = append(pods, newMulticlusterPod(withOrdinals.pod.DeepCopy(), existing.set.clusterName, existing.set.canonicalClusterName))
+				pods = append(pods, &MulticlusterPod{Pod: withOrdinals.pod.DeepCopy(), clusterName: existing.set.clusterName, canonicalClusterName: existing.set.canonicalClusterName})
 			} else {
 				lastRevision := existing.revisions[len(existing.revisions)-1]
 				if withOrdinals.pod.Labels[appsv1.StatefulSetRevisionLabel] != lastRevision.Name {
-					pods = append(pods, newMulticlusterPod(withOrdinals.pod.DeepCopy(), existing.set.clusterName, existing.set.canonicalClusterName))
+					pods = append(pods, &MulticlusterPod{Pod: withOrdinals.pod.DeepCopy(), clusterName: existing.set.clusterName, canonicalClusterName: existing.set.canonicalClusterName})
 				}
 			}
 		}

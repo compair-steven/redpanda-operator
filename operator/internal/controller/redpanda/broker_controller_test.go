@@ -235,95 +235,10 @@ func (s *BrokerControllerSuite) TestFinalizerDecommission() {
 	t, ctx, cancel, c := s.setup()
 	defer cancel()
 
-	rp := s.minimalRP()
-	rp.Spec.ClusterSpec.Statefulset.Replicas = ptr.To(3)
+	rp, brokers := s.setupBrokerCluster(t, ctx, c, brokerClusterOpts{
+		grantDuration: 10 * time.Minute,
+	})
 
-	s.applyAndWait(t, ctx, c, rp)
-
-	// Orphan-delete the StatefulSet so pods survive.
-	var sts client.ObjectList
-	_ = sts
-	stsKey := client.ObjectKey{Name: rp.Name, Namespace: rp.Namespace}
-	var stsObj client.Object
-	{
-		var found appsv1.StatefulSet
-		require.NoError(t, c.Get(ctx, stsKey, &found))
-		stsObj = &found
-	}
-	require.NoError(t, c.Delete(ctx, stsObj, client.PropagationPolicy(metav1.DeletePropagationOrphan)))
-
-	// Pause reconciliation so the Redpanda controller doesn't recreate the STS.
-	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(rp), rp))
-	patch := client.MergeFrom(rp.DeepCopy())
-	if rp.Annotations == nil {
-		rp.Annotations = map[string]string{}
-	}
-	rp.Annotations["cluster.redpanda.com/managed"] = "false"
-	require.NoError(t, c.Patch(ctx, rp, patch))
-
-	// Create Broker CRs for all 3 pods.
-	var brokers []*redpandav1alpha2.Broker
-	for i := range 3 {
-		podName := fmt.Sprintf("%s-%d", rp.Name, i)
-		var pod corev1.Pod
-		require.NoError(t, c.Get(ctx, client.ObjectKey{Name: podName, Namespace: rp.Namespace}, &pod))
-
-		podSpec := pod.Spec
-		podSpec.NodeName = ""
-
-		specBytes, err := yaml.Marshal(podSpec)
-		require.NoError(t, err)
-		checksum := fmt.Sprintf("%x", sha256.Sum256(specBytes))
-
-		var existingClaims []redpandav1alpha2.ExistingClaim
-		for _, vol := range pod.Spec.Volumes {
-			if vol.PersistentVolumeClaim != nil {
-				existingClaims = append(existingClaims, redpandav1alpha2.ExistingClaim{
-					Name: vol.PersistentVolumeClaim.ClaimName,
-				})
-			}
-		}
-
-		broker := &redpandav1alpha2.Broker{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: fmt.Sprintf("%s-%d", rp.Name, i),
-			},
-			Spec: redpandav1alpha2.BrokerSpec{
-				ClusterRef:   redpandav1alpha2.ClusterRef{Name: rp.Name},
-				NetworkIndex: ptr.To(int32(i)),
-				PodTemplate: redpandav1alpha2.BrokerPodTemplate{
-					Labels:      pod.Labels,
-					Annotations: map[string]string{"config.redpanda.com/checksum": checksum},
-					Spec:        podSpec,
-				},
-				Storage: redpandav1alpha2.BrokerStorage{
-					ExistingClaims: existingClaims,
-				},
-			},
-		}
-		require.NoError(t, c.Create(ctx, broker))
-		brokers = append(brokers, broker)
-	}
-
-	// Grant roll-grants to all brokers.
-	deadline := strconv.FormatInt(time.Now().Add(10*time.Minute).Unix(), 10)
-	for _, b := range brokers {
-		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(b), b))
-		p := client.MergeFrom(b.DeepCopy())
-		if b.Annotations == nil {
-			b.Annotations = map[string]string{}
-		}
-		checksum := b.Spec.PodTemplate.Annotations["config.redpanda.com/checksum"]
-		b.Annotations["operator.redpanda.com/roll-grant"] = checksum + "/" + deadline
-		require.NoError(t, c.Patch(ctx, b, p))
-	}
-
-	// Wait for all brokers to reach Running.
-	for _, b := range brokers {
-		s.waitForPhase(t, ctx, c, b, redpandav1alpha2.BrokerPhaseRunning)
-	}
-
-	// Verify the admin API sees 3 brokers.
 	admin, err := s.clientFactory.RedpandaAdminClient(ctx, brokers[0])
 	require.NoError(t, err)
 
@@ -365,88 +280,10 @@ func (s *BrokerControllerSuite) TestSpecDecommission() {
 	t, ctx, cancel, c := s.setup()
 	defer cancel()
 
-	rp := s.minimalRP()
-	rp.Spec.ClusterSpec.Statefulset.Replicas = ptr.To(3)
+	rp, brokers := s.setupBrokerCluster(t, ctx, c, brokerClusterOpts{
+		grantDuration: 10 * time.Minute,
+	})
 
-	s.applyAndWait(t, ctx, c, rp)
-
-	// Orphan-delete the StatefulSet so pods survive.
-	var found appsv1.StatefulSet
-	require.NoError(t, c.Get(ctx, client.ObjectKey{Name: rp.Name, Namespace: rp.Namespace}, &found))
-	require.NoError(t, c.Delete(ctx, &found, client.PropagationPolicy(metav1.DeletePropagationOrphan)))
-
-	// Pause Redpanda reconciliation.
-	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(rp), rp))
-	patch := client.MergeFrom(rp.DeepCopy())
-	if rp.Annotations == nil {
-		rp.Annotations = map[string]string{}
-	}
-	rp.Annotations["cluster.redpanda.com/managed"] = "false"
-	require.NoError(t, c.Patch(ctx, rp, patch))
-
-	// Create Broker CRs for all 3 pods.
-	var brokers []*redpandav1alpha2.Broker
-	for i := range 3 {
-		podName := fmt.Sprintf("%s-%d", rp.Name, i)
-		var pod corev1.Pod
-		require.NoError(t, c.Get(ctx, client.ObjectKey{Name: podName, Namespace: rp.Namespace}, &pod))
-
-		podSpec := pod.Spec
-		podSpec.NodeName = ""
-
-		specBytes, err := yaml.Marshal(podSpec)
-		require.NoError(t, err)
-		checksum := fmt.Sprintf("%x", sha256.Sum256(specBytes))
-
-		var existingClaims []redpandav1alpha2.ExistingClaim
-		for _, vol := range pod.Spec.Volumes {
-			if vol.PersistentVolumeClaim != nil {
-				existingClaims = append(existingClaims, redpandav1alpha2.ExistingClaim{
-					Name: vol.PersistentVolumeClaim.ClaimName,
-				})
-			}
-		}
-
-		broker := &redpandav1alpha2.Broker{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: fmt.Sprintf("%s-%d", rp.Name, i),
-			},
-			Spec: redpandav1alpha2.BrokerSpec{
-				ClusterRef:   redpandav1alpha2.ClusterRef{Name: rp.Name},
-				NetworkIndex: ptr.To(int32(i)),
-				PodTemplate: redpandav1alpha2.BrokerPodTemplate{
-					Labels:      pod.Labels,
-					Annotations: map[string]string{"config.redpanda.com/checksum": checksum},
-					Spec:        podSpec,
-				},
-				Storage: redpandav1alpha2.BrokerStorage{
-					ExistingClaims: existingClaims,
-				},
-			},
-		}
-		require.NoError(t, c.Create(ctx, broker))
-		brokers = append(brokers, broker)
-	}
-
-	// Grant roll-grants to all brokers.
-	deadline := strconv.FormatInt(time.Now().Add(10*time.Minute).Unix(), 10)
-	for _, b := range brokers {
-		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(b), b))
-		p := client.MergeFrom(b.DeepCopy())
-		if b.Annotations == nil {
-			b.Annotations = map[string]string{}
-		}
-		checksum := b.Spec.PodTemplate.Annotations["config.redpanda.com/checksum"]
-		b.Annotations["operator.redpanda.com/roll-grant"] = checksum + "/" + deadline
-		require.NoError(t, c.Patch(ctx, b, p))
-	}
-
-	// Wait for all brokers to reach Running.
-	for _, b := range brokers {
-		s.waitForPhase(t, ctx, c, b, redpandav1alpha2.BrokerPhaseRunning)
-	}
-
-	// Verify the admin API sees 3 brokers.
 	admin, err := s.clientFactory.RedpandaAdminClient(ctx, brokers[0])
 	require.NoError(t, err)
 
@@ -513,98 +350,10 @@ func (s *BrokerControllerSuite) TestPVAffinityRemediation() {
 	t, ctx, cancel, c := s.setup()
 	defer cancel()
 
-	rp := s.minimalRP()
-	rp.Spec.ClusterSpec.Statefulset.Replicas = ptr.To(3)
-
-	s.applyAndWait(t, ctx, c, rp)
-
-	// Orphan-delete the StatefulSet so pods survive.
-	var found appsv1.StatefulSet
-	require.NoError(t, c.Get(ctx, client.ObjectKey{Name: rp.Name, Namespace: rp.Namespace}, &found))
-	require.NoError(t, c.Delete(ctx, &found, client.PropagationPolicy(metav1.DeletePropagationOrphan)))
-
-	// Pause Redpanda reconciliation.
-	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(rp), rp))
-	patch := client.MergeFrom(rp.DeepCopy())
-	if rp.Annotations == nil {
-		rp.Annotations = map[string]string{}
-	}
-	rp.Annotations["cluster.redpanda.com/managed"] = "false"
-	require.NoError(t, c.Patch(ctx, rp, patch))
-
-	// Create Broker CRs for all 3 pods.
-	// Use VolumeClaimTemplates (not ExistingClaims) so the controller can
-	// recreate PVCs after PV-affinity remediation deletes them.
-	var brokers []*redpandav1alpha2.Broker
-	for i := range 3 {
-		podName := fmt.Sprintf("%s-%d", rp.Name, i)
-		var pod corev1.Pod
-		require.NoError(t, c.Get(ctx, client.ObjectKey{Name: podName, Namespace: rp.Namespace}, &pod))
-
-		podSpec := pod.Spec
-		podSpec.NodeName = ""
-
-		specBytes, err := yaml.Marshal(podSpec)
-		require.NoError(t, err)
-		checksum := fmt.Sprintf("%x", sha256.Sum256(specBytes))
-
-		var vcts []redpandav1alpha2.BrokerVolumeClaim
-		for _, vol := range pod.Spec.Volumes {
-			if vol.PersistentVolumeClaim == nil {
-				continue
-			}
-			pvcName := vol.PersistentVolumeClaim.ClaimName
-			vctName := strings.TrimSuffix(pvcName, "-"+podName)
-
-			var pvc corev1.PersistentVolumeClaim
-			require.NoError(t, c.Get(ctx, client.ObjectKey{Name: pvcName, Namespace: rp.Namespace}, &pvc))
-
-			pvcSpec := pvc.Spec
-			pvcSpec.VolumeName = ""
-			vcts = append(vcts, redpandav1alpha2.BrokerVolumeClaim{
-				Name: vctName,
-				Spec: pvcSpec,
-			})
-		}
-
-		broker := &redpandav1alpha2.Broker{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: fmt.Sprintf("%s-%d", rp.Name, i),
-			},
-			Spec: redpandav1alpha2.BrokerSpec{
-				ClusterRef:   redpandav1alpha2.ClusterRef{Name: rp.Name},
-				NetworkIndex: ptr.To(int32(i)),
-				PodTemplate: redpandav1alpha2.BrokerPodTemplate{
-					Labels:      pod.Labels,
-					Annotations: map[string]string{"config.redpanda.com/checksum": checksum},
-					Spec:        podSpec,
-				},
-				Storage: redpandav1alpha2.BrokerStorage{
-					VolumeClaimTemplates: vcts,
-				},
-			},
-		}
-		require.NoError(t, c.Create(ctx, broker))
-		brokers = append(brokers, broker)
-	}
-
-	// Grant roll-grants to all brokers.
-	deadline := strconv.FormatInt(time.Now().Add(30*time.Minute).Unix(), 10)
-	for _, b := range brokers {
-		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(b), b))
-		p := client.MergeFrom(b.DeepCopy())
-		if b.Annotations == nil {
-			b.Annotations = map[string]string{}
-		}
-		checksum := b.Spec.PodTemplate.Annotations["config.redpanda.com/checksum"]
-		b.Annotations["operator.redpanda.com/roll-grant"] = checksum + "/" + deadline
-		require.NoError(t, c.Patch(ctx, b, p))
-	}
-
-	// Wait for all brokers to reach Running.
-	for _, b := range brokers {
-		s.waitForPhase(t, ctx, c, b, redpandav1alpha2.BrokerPhaseRunning)
-	}
+	_, brokers := s.setupBrokerCluster(t, ctx, c, brokerClusterOpts{
+		useVolumeClaimTemplates: true,
+		grantDuration:           30 * time.Minute,
+	})
 
 	// Pick the target broker and find which node its pod is on.
 	target := brokers[0]
@@ -698,6 +447,111 @@ func (s *BrokerControllerSuite) TestPVAffinityRemediation() {
 }
 
 // --- helpers ---
+
+type brokerClusterOpts struct {
+	useVolumeClaimTemplates bool
+	grantDuration           time.Duration
+}
+
+// setupBrokerCluster creates a 3-node Redpanda cluster, orphan-deletes its
+// StatefulSet, pauses reconciliation, creates Broker CRs for each pod,
+// grants roll-grants, and waits for all brokers to reach Running.
+func (s *BrokerControllerSuite) setupBrokerCluster(t *testing.T, ctx context.Context, c client.Client, opts brokerClusterOpts) (*redpandav1alpha2.Redpanda, []*redpandav1alpha2.Broker) {
+	rp := s.minimalRP()
+	rp.Spec.ClusterSpec.Statefulset.Replicas = ptr.To(3)
+	s.applyAndWait(t, ctx, c, rp)
+
+	var found appsv1.StatefulSet
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Name: rp.Name, Namespace: rp.Namespace}, &found))
+	require.NoError(t, c.Delete(ctx, &found, client.PropagationPolicy(metav1.DeletePropagationOrphan)))
+
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(rp), rp))
+	patch := client.MergeFrom(rp.DeepCopy())
+	if rp.Annotations == nil {
+		rp.Annotations = map[string]string{}
+	}
+	rp.Annotations["cluster.redpanda.com/managed"] = "false"
+	require.NoError(t, c.Patch(ctx, rp, patch))
+
+	var brokers []*redpandav1alpha2.Broker
+	for i := range 3 {
+		podName := fmt.Sprintf("%s-%d", rp.Name, i)
+		var pod corev1.Pod
+		require.NoError(t, c.Get(ctx, client.ObjectKey{Name: podName, Namespace: rp.Namespace}, &pod))
+
+		podSpec := pod.Spec
+		podSpec.NodeName = ""
+
+		specBytes, err := yaml.Marshal(podSpec)
+		require.NoError(t, err)
+		checksum := fmt.Sprintf("%x", sha256.Sum256(specBytes))
+
+		storage := redpandav1alpha2.BrokerStorage{}
+		if opts.useVolumeClaimTemplates {
+			for _, vol := range pod.Spec.Volumes {
+				if vol.PersistentVolumeClaim == nil {
+					continue
+				}
+				pvcName := vol.PersistentVolumeClaim.ClaimName
+				vctName := strings.TrimSuffix(pvcName, "-"+podName)
+
+				var pvc corev1.PersistentVolumeClaim
+				require.NoError(t, c.Get(ctx, client.ObjectKey{Name: pvcName, Namespace: rp.Namespace}, &pvc))
+
+				pvcSpec := pvc.Spec
+				pvcSpec.VolumeName = ""
+				storage.VolumeClaimTemplates = append(storage.VolumeClaimTemplates, redpandav1alpha2.BrokerVolumeClaim{
+					Name: vctName,
+					Spec: pvcSpec,
+				})
+			}
+		} else {
+			for _, vol := range pod.Spec.Volumes {
+				if vol.PersistentVolumeClaim != nil {
+					storage.ExistingClaims = append(storage.ExistingClaims, redpandav1alpha2.ExistingClaim{
+						Name: vol.PersistentVolumeClaim.ClaimName,
+					})
+				}
+			}
+		}
+
+		broker := &redpandav1alpha2.Broker{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: fmt.Sprintf("%s-%d", rp.Name, i),
+			},
+			Spec: redpandav1alpha2.BrokerSpec{
+				ClusterRef:   redpandav1alpha2.ClusterRef{Name: rp.Name},
+				NetworkIndex: ptr.To(int32(i)),
+				PodTemplate: redpandav1alpha2.BrokerPodTemplate{
+					Labels:      pod.Labels,
+					Annotations: map[string]string{"config.redpanda.com/checksum": checksum},
+					Spec:        podSpec,
+				},
+				Storage: storage,
+			},
+		}
+		require.NoError(t, c.Create(ctx, broker))
+		brokers = append(brokers, broker)
+	}
+
+	deadline := strconv.FormatInt(time.Now().Add(opts.grantDuration).Unix(), 10)
+	for _, b := range brokers {
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(b), b))
+		p := client.MergeFrom(b.DeepCopy())
+		if b.Annotations == nil {
+			b.Annotations = map[string]string{}
+		}
+		checksum := b.Spec.PodTemplate.Annotations["config.redpanda.com/checksum"]
+		b.Annotations["operator.redpanda.com/roll-grant"] = checksum + "/" + deadline
+		require.NoError(t, c.Patch(ctx, b, p))
+	}
+
+	for _, b := range brokers {
+		s.waitForPhase(t, ctx, c, b, redpandav1alpha2.BrokerPhaseRunning)
+	}
+
+	return rp, brokers
+}
 
 func (s *BrokerControllerSuite) minimalBroker(clusterName string) *redpandav1alpha2.Broker {
 	return &redpandav1alpha2.Broker{
