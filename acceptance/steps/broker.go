@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	runtimeclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -81,6 +82,8 @@ func createBrokerCRsForCluster(ctx context.Context, t framework.TestingT, cluste
 		checksum := fmt.Sprintf("%x", sha256.Sum256(specBytes))
 
 		// Collect existing PVC names from the pod's volumes.
+		// For StatefulSet pods, the ClaimName is already the full PVC name
+		// (e.g. "datadir-broker-test-0"), not the VolumeClaimTemplate name.
 		var existingClaims []redpandav1alpha2.ExistingClaim
 		for _, vol := range pod.Spec.Volumes {
 			if vol.PersistentVolumeClaim != nil {
@@ -231,6 +234,92 @@ func brokerPodShouldHaveEnv(ctx context.Context, t framework.TestingT, brokerNam
 		t.Logf("Broker %q pod %q does not yet have env %s=%s", brokerName, pod.Name, envName, envValue)
 		return false
 	}, 5*time.Minute, 5*time.Second, "Broker %q pod never got env %s=%s", brokerName, envName, envValue)
+}
+
+func brokerShouldNotBeInMaintenanceMode(ctx context.Context, t framework.TestingT, brokerName, clusterName string) {
+	key := t.ResourceKey(brokerName)
+	var broker redpandav1alpha2.Broker
+	require.NoError(t, t.Get(ctx, key, &broker))
+	require.NotNil(t, broker.Status.BrokerID, "broker %q has no broker ID", brokerName)
+	brokerID := int(*broker.Status.BrokerID)
+
+	clients := clientsForCluster(ctx, clusterName)
+	admin := clients.RedpandaAdmin(ctx)
+
+	brokers, err := admin.Brokers(ctx)
+	require.NoError(t, err)
+
+	for _, b := range brokers {
+		if b.NodeID == brokerID {
+			draining := b.Maintenance != nil && b.Maintenance.Draining
+			t.Logf("Broker %q (nodeID=%d) maintenance=%+v", brokerName, brokerID, b.Maintenance)
+			require.False(t, draining, "broker %q (nodeID=%d) is still in maintenance mode", brokerName, brokerID)
+			return
+		}
+	}
+	t.Fatalf("broker %q (nodeID=%d) not found in admin API response", brokerName, brokerID)
+}
+
+func brokerPVCsShouldBeOwnedByBrokerCR(ctx context.Context, t framework.TestingT, brokerName, _ string) {
+	key := t.ResourceKey(brokerName)
+	var broker redpandav1alpha2.Broker
+	require.NoError(t, t.Get(ctx, key, &broker))
+
+	require.NotEmpty(t, broker.Spec.Storage.ExistingClaims, "Broker %q has no ExistingClaims", brokerName)
+	for _, ec := range broker.Spec.Storage.ExistingClaims {
+		var pvc corev1.PersistentVolumeClaim
+		require.NoError(t, t.Get(ctx, runtimeclient.ObjectKey{Name: ec.Name, Namespace: key.Namespace}, &pvc))
+
+		ctrl := metav1.GetControllerOf(&pvc)
+		require.NotNil(t, ctrl, "PVC %q has no controller ownerRef", ec.Name)
+		require.Equal(t, broker.Name, ctrl.Name, "PVC %q controller ownerRef name mismatch", ec.Name)
+		require.Equal(t, "Broker", ctrl.Kind, "PVC %q controller ownerRef kind mismatch", ec.Name)
+		t.Logf("PVC %q is owned by Broker %q", ec.Name, broker.Name)
+	}
+}
+
+func allBrokerCRsShouldHaveConditions(ctx context.Context, t framework.TestingT, clusterName string) {
+	key := t.ResourceKey(clusterName)
+	var brokers redpandav1alpha2.BrokerList
+	require.NoError(t, t.List(ctx, &brokers, runtimeclient.InNamespace(key.Namespace)))
+	require.NotEmpty(t, brokers.Items)
+
+	for _, b := range brokers.Items {
+		for _, condType := range []string{"Ready", "PodScheduled", "BrokerRegistered", "StorageBound"} {
+			found := false
+			for _, c := range b.Status.Conditions {
+				if c.Type == condType {
+					found = true
+					require.Equal(t, string(metav1.ConditionTrue), string(c.Status),
+						"Broker %q condition %s is %s (want True)", b.Name, condType, c.Status)
+					break
+				}
+			}
+			require.True(t, found, "Broker %q missing condition %s", b.Name, condType)
+		}
+		t.Logf("Broker %q has all 4 conditions True", b.Name)
+	}
+}
+
+func brokerShouldHaveCondition(ctx context.Context, t framework.TestingT, brokerName, condType, expectedStatus string) {
+	key := t.ResourceKey(brokerName)
+	want := metav1.ConditionStatus(expectedStatus)
+	require.Eventually(t, func() bool {
+		var broker redpandav1alpha2.Broker
+		if err := t.Get(ctx, key, &broker); err != nil {
+			return false
+		}
+		cond := apimeta.FindStatusCondition(broker.Status.Conditions, condType)
+		if cond == nil {
+			t.Logf("Broker %q missing condition %s", brokerName, condType)
+			return false
+		}
+		if cond.Status != want {
+			t.Logf("Broker %q condition %s=%s (want %s)", brokerName, condType, cond.Status, want)
+			return false
+		}
+		return true
+	}, 2*time.Minute, 5*time.Second, "Broker %q condition %s never reached %s", brokerName, condType, expectedStatus)
 }
 
 func clusterAdminAPIShouldShowBrokers(ctx context.Context, t framework.TestingT, clusterName string, count int) {

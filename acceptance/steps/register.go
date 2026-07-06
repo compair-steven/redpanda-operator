@@ -187,6 +187,10 @@ func init() {
 	framework.RegisterStep(`^cluster "([^"]*)" admin API should show (\d+) brokers$`, clusterAdminAPIShouldShowBrokers)
 	framework.RegisterStep(`^I update Broker "([^"]*)" pod template with env "([^"]*)" for cluster "([^"]*)"$`, updateBrokerPodTemplateEnv)
 	framework.RegisterStep(`^Broker "([^"]*)" pod should have env "([^"]*)" = "([^"]*)"$`, brokerPodShouldHaveEnv)
+	framework.RegisterStep(`^Broker "([^"]*)" should not be in maintenance mode in cluster "([^"]*)"$`, brokerShouldNotBeInMaintenanceMode)
+	framework.RegisterStep(`^Broker "([^"]*)" PVCs should be owned by its Broker CR in cluster "([^"]*)"$`, brokerPVCsShouldBeOwnedByBrokerCR)
+	framework.RegisterStep(`^all Broker CRs for cluster "([^"]*)" should have conditions Ready, PodScheduled, BrokerRegistered, StorageBound as True$`, allBrokerCRsShouldHaveConditions)
+	framework.RegisterStep(`^Broker "([^"]*)" should have condition "([^"]*)" as "([^"]*)"$`, brokerShouldHaveCondition)
 
 	// Debug steps
 	framework.RegisterStep(`^I become debuggable$`, sleepALongTime)
