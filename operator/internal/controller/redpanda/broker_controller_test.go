@@ -381,9 +381,28 @@ func (s *BrokerControllerSuite) TestPVAffinityRemediation() {
 		originalPVNames[name] = pvc.Spec.VolumeName
 	}
 
-	// Delete the k3d node.
+	// Delete the k3d node. Ensure a replacement is always created, even on
+	// test failure, so other tests sharing this k3d cluster are not impacted.
+	var nodesBefore corev1.NodeList
+	require.NoError(t, s.env.Client().List(ctx, &nodesBefore))
+	expectedNodeCount := len(nodesBefore.Items)
+
 	t.Logf("deleting k3d node %q", targetNode)
 	require.NoError(t, s.env.Host().DeleteNode(targetNode))
+	t.Cleanup(func() {
+		var nodes corev1.NodeList
+		if err := s.env.Client().List(context.Background(), &nodes); err != nil {
+			t.Logf("WARNING: failed to list nodes during cleanup: %v", err)
+			return
+		}
+		if len(nodes.Items) >= expectedNodeCount {
+			return
+		}
+		t.Logf("cluster has %d nodes (expected %d), creating replacement", len(nodes.Items), expectedNodeCount)
+		if err := s.env.Host().CreateNode(); err != nil {
+			t.Logf("WARNING: failed to create replacement k3d node during cleanup: %v", err)
+		}
+	})
 
 	// Delete the Kubernetes Node object so the Broker controller sees it as gone.
 	var nodeObj corev1.Node
